@@ -1,4 +1,5 @@
 #!/bin/bash
+if [ -z "$BASH_VERSION" ]; then exec /bin/bash "$0" "$@"; fi
 
 # =========================================================
 # 脚本名称: Sing-box Script By Shinyuz (v1.9.5 - Bug Fixes)
@@ -21,6 +22,19 @@ FROM_MODIFY=false
 NEED_RELOAD=false
 VIEW_ONLY=false
 MONITOR_INITIALIZED=false
+IS_OPENWRT=false
+[[ -f /etc/openwrt_release ]] && IS_OPENWRT=true
+OPENWRT_SERVICE="singbox-nodes"
+OPENWRT_MONITOR_SERVICE="singbox-nodes-traffic"
+SB_SHORTCUT="/usr/bin/sb"
+if [[ "$IS_OPENWRT" == "true" ]]; then
+    WORKDIR="/etc/singbox-nodes"
+    CONFIG_FILE="$WORKDIR/config.json"
+    PK_FILE="$WORKDIR/vless_pk.conf"
+    TG_CONF="$WORKDIR/tg_notify.conf"
+    SB_BIN="$WORKDIR/sing-box"
+    SB_SHORTCUT="/usr/bin/sbn"
+fi
 
 # --- 颜色定义 ---
 RED='\e[0;31m'
@@ -29,6 +43,89 @@ YELLOW='\e[0;33m'
 CYAN='\e[0;36m'
 SKY='\e[0;36m'
 PLAIN='\e[0m'
+
+# OpenWrt 使用 procd、logread 和 /etc/crontabs/root；只在该系统上提供兼容入口。
+if [[ "$IS_OPENWRT" == "true" ]]; then
+    # 旧脚本内部使用的 nft 表名只在本实例内映射，避免碰现有 sing-box/防火墙表。
+    nft() {
+        local arg
+        local -a args=()
+        for arg in "$@"; do
+            case "$arg" in
+                singbox_stats) args+=(singbox_nodes_stats) ;;
+                sb_block) args+=(singbox_nodes_block) ;;
+                *) args+=("$arg") ;;
+            esac
+        done
+        command nft "${args[@]}"
+    }
+    systemctl() {
+        local action=$1 target="${@: -1}"
+        case "$action" in
+            is-active)
+                "/etc/init.d/$OPENWRT_SERVICE" running >/dev/null 2>&1 || return 1
+                [[ "$2" == "--quiet" ]] || echo active
+                ;;
+            show) echo 0 ;; # OpenWrt 不通过 systemd 获取 MainPID；apply_config 会走重启。
+            start|stop|restart|reload|enable|disable)
+                [[ "$target" == "sing-box" ]] || return 1
+                "/etc/init.d/$OPENWRT_SERVICE" "$action"
+                ;;
+            daemon-reload) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    journalctl() {
+        local count=30 i
+        for ((i=1; i<=$#; i++)); do
+            if [[ "${!i}" == "-n" ]]; then
+                local j=$((i+1))
+                count="${!j}"
+                break
+            fi
+        done
+        logread 2>/dev/null | grep -E 'singbox-nodes|sing-box' | tail -n "$count"
+    }
+    crontab() {
+        local file=/etc/crontabs/root tmp
+        case "$1" in
+            -l) [[ -f "$file" ]] && command cat "$file" ;;
+            -)
+                mkdir -p /etc/crontabs || return 1
+                tmp=$(mktemp /etc/crontabs/.root.XXXXXX) || return 1
+                command cat > "$tmp" && mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+                /etc/init.d/cron enable >/dev/null 2>&1
+                /etc/init.d/cron restart >/dev/null 2>&1
+                ;;
+            *) return 1 ;;
+        esac
+    }
+fi
+
+install_openwrt_sb_service() {
+    [[ "$IS_OPENWRT" == "true" ]] || return 1
+    if [[ -e "/etc/init.d/$OPENWRT_SERVICE" && ! -f "$WORKDIR/.script_openwrt_service" ]]; then
+        echo -e "${RED}检测到其他 $OPENWRT_SERVICE 服务，已停止安装以避免覆盖。${PLAIN}"
+        return 1
+    fi
+    cat > "/etc/init.d/$OPENWRT_SERVICE" <<EOF
+#!/bin/sh /etc/rc.common
+START=95
+STOP=05
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command "$SB_BIN" run -c "$CONFIG_FILE"
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+EOF
+    chmod 755 "/etc/init.d/$OPENWRT_SERVICE"
+    touch "$WORKDIR/.script_openwrt_service"
+    "/etc/init.d/$OPENWRT_SERVICE" enable
+}
 
 # =========================================================
 # 核心函数
@@ -135,6 +232,12 @@ apply_config() {
         return 1
     fi
 
+    if [[ "$IS_OPENWRT" == "true" && -f "$WORKDIR/.manual_service_stop" ]]; then
+        echo -e "${YELLOW}sing-box 已手动停止；配置已保存，将在下次启动服务时生效。${PLAIN}"
+        init_nftables
+        return 0
+    fi
+
     # [Graceful Restart] 如果 config 的运行时部分没变 且 sing-box 还活着，就跳过 restart
     local new_fp old_fp
     new_fp=$(_sb_runtime_fingerprint)
@@ -228,6 +331,42 @@ get_initial_sb_version() {
 
 check_dependencies() {
     SB_FRESH_INSTALL=false
+    if [[ "$IS_OPENWRT" == "true" ]]; then
+        local openwrt_packages=()
+        local openwrt_release=""
+        openwrt_release=$( . /etc/openwrt_release; printf '%s' "$DISTRIB_RELEASE" )
+        case "$openwrt_release:$(uname -m)" in
+            23.05.*:x86_64|24.10.*:aarch64) ;;
+            *) echo -e "${RED}目前仅适配 23.05.x x86_64 或 24.10.x aarch64 的 OpenWrt 系统；当前是 $openwrt_release/$(uname -m)。${PLAIN}"; return 1 ;;
+        esac
+        if ! command -v opkg >/dev/null 2>&1; then
+            echo -e "${RED}当前 OpenWrt 没有 opkg，暂不支持自动安装依赖。${PLAIN}"
+            return 1
+        fi
+        if [[ -e "/etc/init.d/$OPENWRT_SERVICE" && ! -f "$WORKDIR/.script_openwrt_service" ]] ||
+           [[ -d "$WORKDIR" && ! -f "$WORKDIR/.script_openwrt_service" && ( -e "$SB_BIN" || -e "$CONFIG_FILE" ) ]]; then
+            echo -e "${RED}检测到同名的独立实例文件，但没有本脚本的标记；为避免覆盖，已停止。${PLAIN}"
+            return 1
+        fi
+        command -v jq >/dev/null 2>&1 || openwrt_packages+=(jq)
+        command -v curl >/dev/null 2>&1 || openwrt_packages+=(curl)
+        command -v openssl >/dev/null 2>&1 || openwrt_packages+=(openssl-util)
+        if (( ${#openwrt_packages[@]} > 0 )); then
+            opkg update && opkg install "${openwrt_packages[@]}" || {
+                echo -e "${RED}OpenWrt 依赖安装失败：${openwrt_packages[*]}${PLAIN}"
+                return 1
+            }
+        fi
+        if [[ -z "$(type -P nft)" ]]; then
+            echo -e "${RED}缺少 nft；请先安装 nftables，脚本不会改动现有防火墙。${PLAIN}"
+            return 1
+        fi
+        if ! command -v uci >/dev/null 2>&1 || ! command -v fw4 >/dev/null 2>&1 ||
+           [[ ! -x /etc/init.d/firewall || ! -x /etc/init.d/cron ]]; then
+            echo -e "${RED}缺少 OpenWrt 的 UCI、fw4、firewall 或 cron 服务，无法安全管理端口。${PLAIN}"
+            return 1
+        fi
+    fi
     # ==========================================
     # 1. 强力安装 jq (修复部分机器安装失败问题)
     # ==========================================
@@ -283,7 +422,7 @@ check_dependencies() {
     # ==========================================
     # 2. 其他依赖 (nftables, cron)
     # ==========================================
-    if ! command -v nft &> /dev/null; then
+    if [[ "$IS_OPENWRT" != "true" ]] && ! command -v nft &> /dev/null; then
         if [[ -f /etc/debian_version ]]; then
             apt-get install -y nftables >/dev/null 2>&1
         else
@@ -292,7 +431,7 @@ check_dependencies() {
         systemctl enable --now nftables >/dev/null 2>&1
     fi
 
-    if ! command -v crontab &> /dev/null; then
+    if [[ "$IS_OPENWRT" != "true" ]] && ! command -v crontab &> /dev/null; then
         if [[ -f /etc/debian_version ]]; then
             apt-get install -y cron >/dev/null 2>&1
         else
@@ -315,12 +454,17 @@ check_dependencies() {
             aarch64) cputype="arm64" ;;
             *) echo -e "${RED}不支持的架构: $ARCH${PLAIN}"; exit 1 ;;
         esac
+        [[ "$IS_OPENWRT" == "true" ]] && cputype="${cputype}-musl"
         
         # 2. 智能版本检测与策略选择
         echo -e "正在选择首次安装的核心版本..."
         echo -e ""  # [空行]
         
-        ONLINE_TAG=$(get_initial_sb_version) || exit 1
+        if [[ "$IS_OPENWRT" == "true" ]]; then
+            ONLINE_TAG="v1.14.10"
+        else
+            ONLINE_TAG=$(get_initial_sb_version) || exit 1
+        fi
         
         if [[ -n "$ONLINE_TAG" ]]; then
             # 情况A: 成功获取到最新版本
@@ -412,6 +556,9 @@ check_dependencies() {
         rm -f $WORKDIR/geosite.db $WORKDIR/geoip.db
         
         # 写入 Service
+        if [[ "$IS_OPENWRT" == "true" ]]; then
+            install_openwrt_sb_service || return 1
+        else
         cat > /etc/systemd/system/sing-box.service <<EOF
 [Unit]
 Description=Sing-box Service
@@ -427,8 +574,12 @@ WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
         systemctl enable sing-box >/dev/null 2>&1
+        fi
         
         SB_FRESH_INSTALL=true
+    fi
+    if [[ "$IS_OPENWRT" == "true" && ! -e "/etc/init.d/$OPENWRT_SERVICE" ]]; then
+        install_openwrt_sb_service || return 1
     fi
     
     # --- 配置文件检查 ---
@@ -467,7 +618,9 @@ EOF
           jq '.outbounds += [{"type":"direct","tag":"ipv6-out","domain_resolver":{"server":"local-dns","strategy":"ipv6_only"}}]' $CONFIG_FILE > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" $CONFIG_FILE
     fi
 
-    if ! systemctl is-active --quiet sing-box; then
+    if [[ "$IS_OPENWRT" == "true" && -f "$WORKDIR/.manual_service_stop" ]]; then
+        : # 用户在服务菜单中主动停止，不在返回主菜单时重新启动。
+    elif ! systemctl is-active --quiet sing-box; then
         if ! systemctl start sing-box; then
             echo -e "${RED}sing-box 服务启动失败，请查看日志：${PLAIN}"
             journalctl -u sing-box -n 30 --no-pager
@@ -493,21 +646,26 @@ EOF
 create_shortcut() {
     mkdir -p $WORKDIR
     current=$(readlink -f "${BASH_SOURCE[0]}")
+    if [[ "$IS_OPENWRT" == "true" && ( -e "$SB_SHORTCUT" || -L "$SB_SHORTCUT" ) &&
+          "$(readlink -f "$SB_SHORTCUT")" != "$current" ]]; then
+        echo -e "${YELLOW}$SB_SHORTCUT 已被其他程序占用，未覆盖；仍可直接运行本脚本。${PLAIN}"
+        return 0
+    fi
     if [[ ! -f "$WORKDIR/.shortcut_fixed" ]]; then
-        if grep -q "alias sb=" ~/.bashrc; then
+        if [[ "$IS_OPENWRT" != "true" ]] && grep -q "alias sb=" ~/.bashrc; then
             sed -i '/alias sb=/d' ~/.bashrc
             unalias sb >/dev/null 2>&1
         fi
-        if [[ "$current" != "/usr/bin/sb" ]]; then
-            ln -sf "$current" /usr/bin/sb
-            chmod +x /usr/bin/sb
+        if [[ "$current" != "$SB_SHORTCUT" ]]; then
+            ln -sf "$current" "$SB_SHORTCUT"
+            chmod +x "$SB_SHORTCUT"
         fi
         touch "$WORKDIR/.shortcut_fixed"
         NEED_RELOAD=true
     else
-        if [[ "$(readlink -f /usr/bin/sb)" != "$current" ]]; then
-            ln -sf "$current" /usr/bin/sb
-            chmod +x /usr/bin/sb
+        if [[ "$(readlink -f "$SB_SHORTCUT")" != "$current" ]]; then
+            ln -sf "$current" "$SB_SHORTCUT"
+            chmod +x "$SB_SHORTCUT"
         fi
     fi
 }
@@ -543,6 +701,10 @@ show_banner() {
     echo -e "" 
     echo -e " sing-box: ${s}"
     echo -e ""
+    if [[ "$IS_OPENWRT" == "true" ]]; then
+        echo -e " 独立实例: ${CYAN}$OPENWRT_SERVICE${PLAIN}（快捷命令 sbn）"
+        echo -e ""
+    fi
     echo -e "${GREEN}======================================================${PLAIN}"
     echo -e "" 
 }
@@ -592,6 +754,83 @@ sync_inbound_block() {
     fi
 }
 
+# 仅管理本脚本创建的 WAN 入站规则，不改动用户已有的防火墙条目。
+sync_openwrt_firewall_ports() {
+    [[ "$IS_OPENWRT" == "true" ]] || return 0
+    command -v uci >/dev/null 2>&1 || { echo -e "${RED}缺少 uci，无法同步 WAN 端口规则。${PLAIN}"; return 1; }
+    local port type listen proto section zone limit rx tx changed=false existing wan_found=false
+    local -A wanted=()
+    while IFS=$'\t' read -r port type listen; do
+        [[ "$port" =~ ^[0-9]+$ ]] || continue
+        [[ "$listen" == "127.0.0.1" || "$listen" == "::1" ]] && continue
+        [[ -f "$WORKDIR/manual_block_${port}.conf" ]] && continue
+        if [[ -f "$WORKDIR/limit_${port}.conf" ]]; then
+            limit=$(cat "$WORKDIR/limit_${port}.conf")
+            if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 )); then
+                read -r rx tx <<< "$(get_quota_traffic "$port")"
+                (( rx + tx >= limit * 1024 * 1024 * 1024 )) && continue
+            fi
+        fi
+        case "$type" in
+            hysteria2|tuic) proto=udp ;;
+            shadowsocks|socks) proto='tcp udp' ;;
+            *) proto=tcp ;;
+        esac
+        wanted["sbn_node_${port}"]="$proto"
+    done < <(jq -r '.inbounds[]? | select(.listen_port != null) | [.listen_port, .type, (.listen // "")] | @tsv' "$CONFIG_FILE" 2>/dev/null)
+
+    existing=$(uci -q show firewall | sed -n 's/^firewall\.\(sbn_node_[0-9]*\)=rule$/\1/p')
+    if (( ${#wanted[@]} == 0 )) && [[ -z "$existing" ]]; then return 0; fi
+    if [[ -n "$(uci changes firewall 2>/dev/null)" ]]; then
+        echo -e "${YELLOW}防火墙存在尚未提交的其他修改；为避免合并提交，暂不自动同步 sing-box 端口。${PLAIN}"
+        return 1
+    fi
+    while read -r zone; do
+        [[ -n "$zone" && "$(uci -q get "firewall.${zone}.name")" == "wan" ]] && wan_found=true
+    done < <(uci -q show firewall | sed -n 's/^firewall\.\([^=]*\)=zone$/\1/p')
+    if (( ${#wanted[@]} > 0 )) && [[ "$wan_found" != "true" ]]; then
+        echo -e "${YELLOW}未找到名为 wan 的防火墙区域；节点已创建，但 WAN 端口需手动放行。${PLAIN}"
+        return 1
+    fi
+
+    while read -r section; do
+        [[ -n "$section" ]] || continue
+        [[ "$(uci -q get "firewall.${section}.name")" == "singbox-nodes port ${section#sbn_node_}" ]] || continue
+        if [[ -z "${wanted[$section]+x}" ]]; then
+            uci -q delete "firewall.$section" || return 1
+            changed=true
+        fi
+    done <<< "$existing"
+
+    for section in "${!wanted[@]}"; do
+        port=${section#sbn_node_}
+        proto=${wanted[$section]}
+        if [[ -n "$(uci -q get "firewall.${section}" 2>/dev/null)" ]] &&
+           [[ "$(uci -q get "firewall.${section}.name")" != "singbox-nodes port $port" ]]; then
+            echo -e "${RED}防火墙条目 $section 已被其他配置占用，未覆盖。${PLAIN}"
+            return 1
+        fi
+        if [[ "$(uci -q get "firewall.${section}.proto")" != "$proto" ]] ||
+           [[ "$(uci -q get "firewall.${section}.dest_port")" != "$port" ]] ||
+           [[ "$(uci -q get "firewall.${section}.src")" != "wan" ]] ||
+           [[ "$(uci -q get "firewall.${section}.target")" != "ACCEPT" ]]; then
+            uci set "firewall.$section=rule" || return 1
+            uci set "firewall.${section}.name=singbox-nodes port $port" || return 1
+            uci set "firewall.${section}.src=wan" || return 1
+            uci set "firewall.${section}.proto=$proto" || return 1
+            uci set "firewall.${section}.dest_port=$port" || return 1
+            uci set "firewall.${section}.target=ACCEPT" || return 1
+            changed=true
+        fi
+    done
+    if [[ "$changed" == "true" ]]; then
+        uci commit firewall && /etc/init.d/firewall reload || {
+            echo -e "${RED}防火墙规则更新失败，请检查 fw4 日志。${PLAIN}"
+            return 1
+        }
+    fi
+}
+
 close_inbound_port_rules() {
     local port=$1
     nft list chain inet sb_block input | grep -q "tcp dport $port drop" || nft add rule inet sb_block input tcp dport "$port" drop
@@ -604,6 +843,7 @@ close_inbound_port() {
     [[ "$port" =~ ^[0-9]+$ ]] || return 1
     touch "$WORKDIR/manual_block_${port}.conf" || return 1
     sync_inbound_block "$port" || return 1
+    sync_openwrt_firewall_ports || return 1
     ensure_monitor_timer
 }
 
@@ -613,6 +853,7 @@ open_inbound_port() {
     [[ "$port" =~ ^[0-9]+$ ]] || return 1
     rm -f "$WORKDIR/manual_block_${port}.conf" || return 1
     sync_inbound_block "$port"
+    sync_openwrt_firewall_ports
 }
 
 init_nftables() {
@@ -678,6 +919,7 @@ init_nftables() {
     for port in $ports; do
         [[ "$port" =~ ^[0-9]+$ ]] && sync_inbound_block "$port"
     done
+    sync_openwrt_firewall_ports
 }
 
 get_port_traffic() {
@@ -749,9 +991,33 @@ get_padding() {
 }
 
 ensure_monitor_timer() {
-    # [Bug11 Fix] 使用 BASH_SOURCE 而非 $0，避免通过 /usr/bin/sb 软链调用时解析异常
+    # 使用 BASH_SOURCE 而非 $0，兼容 Debian 的 sb 与 OpenWrt 的 sbn 软链。
     local self_path
     self_path=$(readlink -f "${BASH_SOURCE[0]}")
+    if [[ "$IS_OPENWRT" == "true" ]]; then
+        if [[ -e "/etc/init.d/$OPENWRT_MONITOR_SERVICE" && ! -f "$WORKDIR/.script_openwrt_monitor" ]]; then
+            echo -e "${RED}已有其他 $OPENWRT_MONITOR_SERVICE 服务，未覆盖。${PLAIN}"
+            return 1
+        fi
+        cat > "/etc/init.d/$OPENWRT_MONITOR_SERVICE" <<EOF
+#!/bin/sh /etc/rc.common
+START=96
+STOP=04
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/bash "$self_path" monitor_loop
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+EOF
+        chmod 755 "/etc/init.d/$OPENWRT_MONITOR_SERVICE"
+        touch "$WORKDIR/.script_openwrt_monitor"
+        "/etc/init.d/$OPENWRT_MONITOR_SERVICE" enable && "/etc/init.d/$OPENWRT_MONITOR_SERVICE" restart
+        return $?
+    fi
     cat > "$MONITOR_SERVICE" <<EOF
 [Unit]
 Description=Singbox Traffic Monitor
@@ -802,15 +1068,75 @@ rename_inbound_in_rules() {
 }
 
 # [Bug1 Fix] 检查端口是否已被现有 inbound 占用
+openwrt_redirect_uses_port() {
+    [[ "$IS_OPENWRT" == "true" ]] || return 1
+    local port=$1 section src enabled target spec token start end
+    while read -r section; do
+        [[ -n "$section" ]] || continue
+        src=$(uci -q get "firewall.${section}.src")
+        [[ -n "$src" && "$src" != "wan" ]] && continue
+        enabled=$(uci -q get "firewall.${section}.enabled")
+        [[ "$enabled" == "0" ]] && continue
+        target=$(uci -q get "firewall.${section}.target")
+        [[ "$target" == "SNAT" ]] && continue
+        spec=$(uci -q get "firewall.${section}.src_dport")
+        if [[ -z "$spec" ]]; then
+            PORT_CONFLICT_REASON="现有 WAN 全端口映射"
+            return 0
+        fi
+        spec=${spec//,/ }
+        for token in $spec; do
+            if [[ "$token" == "$port" ]]; then
+                PORT_CONFLICT_REASON="现有 WAN 端口映射"
+                return 0
+            fi
+            if [[ "$token" =~ ^([0-9]+)[-:]([0-9]+)$ ]]; then
+                start=${BASH_REMATCH[1]}
+                end=${BASH_REMATCH[2]}
+                if (( port >= start && port <= end )); then
+                    PORT_CONFLICT_REASON="现有 WAN 端口映射范围"
+                    return 0
+                fi
+            fi
+        done
+    done < <(uci -q show firewall | sed -n 's/^firewall\.\([^=]*\)=redirect$/\1/p')
+    return 1
+}
+
+openwrt_other_instance_uses_port() {
+    [[ "$IS_OPENWRT" == "true" ]] || return 1
+    local port=$1 hex file
+    # 只读取现有 sing-box 配置和内核套接字；绝不修改另一实例。
+    if [[ -r /etc/sing-box/config.json ]] &&
+       jq -e --argjson p "$port" 'any(.inbounds[]?; .listen_port == $p)' /etc/sing-box/config.json >/dev/null 2>&1; then
+        PORT_CONFLICT_REASON="现有 sing-box 实例"
+        return 0
+    fi
+    printf -v hex '%04X' "$port"
+    for file in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
+        [[ -r "$file" ]] || continue
+        if awk -v port_hex="$hex" 'NR > 1 {split($2, local_addr, ":"); if (toupper(local_addr[2]) == port_hex) exit 10}' "$file"; then
+            :
+        else
+            PORT_CONFLICT_REASON="本机其他监听服务"
+            return 0
+        fi
+    done
+    return 1
+}
+
 check_port_exists() {
     local p=$1
+    PORT_CONFLICT_REASON=""
     [[ -z "$p" || ! "$p" =~ ^[0-9]+$ ]] && return 1
     local exists=$(jq --argjson p "$p" '[.inbounds[].listen_port] | index($p)' $CONFIG_FILE 2>/dev/null)
     if [[ "$exists" != "null" && -n "$exists" ]]; then
+        PORT_CONFLICT_REASON="其他节点"
         return 0
-    else
-        return 1
     fi
+    openwrt_redirect_uses_port "$p" && return 0
+    openwrt_other_instance_uses_port "$p" && return 0
+    return 1
 }
 
 # [Bug3 Fix] 迁移端口相关的限额/限速/nftables/cron/tc 资源（改端口时用）
@@ -855,7 +1181,7 @@ migrate_port_resources() {
 
     # 5. 清理 tc 限速（新端口下次用户自己重新设置）
     local dev=$(ip route 2>/dev/null | grep default | head -n1 | awk '{print $5}')
-    if [[ -n "$dev" ]]; then
+    if [[ "$IS_OPENWRT" != "true" && -n "$dev" ]]; then
         tc filter del dev $dev parent 1:0 protocol ip prio 1 u32 match ip sport $old_port 0xffff >/dev/null 2>&1
         tc class del dev $dev parent 1:1 classid 1:$(printf "%x" $old_port) >/dev/null 2>&1
     fi
@@ -872,7 +1198,7 @@ validate_new_port() {
         return 1
     fi
     if [[ "$new_p" != "$cur_p" ]] && check_port_exists "$new_p"; then
-        echo -e "${RED}错误：端口 $new_p 已被其他节点占用${PLAIN}"
+        echo -e "${RED}错误：端口 $new_p 已被${PORT_CONFLICT_REASON}占用${PLAIN}"
         return 1
     fi
     return 0
@@ -903,6 +1229,7 @@ update_sb_core() {
         aarch64) cputype="arm64" ;;
         *) echo -e "${RED}错误：不支持的系统架构 ($arch)${PLAIN}"; return 1 ;;
     esac
+    [[ "$IS_OPENWRT" == "true" ]] && cputype="${cputype}-musl"
 
     tag=$(get_latest_version)
     if [[ -z "$tag" ]]; then
@@ -1035,6 +1362,10 @@ update_sb_core() {
 }
 
 install_caddy() {
+    if [[ "$IS_OPENWRT" == "true" ]]; then
+        echo -e "${RED}OpenWrt 模式不支持 Caddy 节点。${PLAIN}"
+        return 1
+    fi
     # --- 内部函数：获取最新版本 ---
     get_latest_caddy_ver() {
         wget -qO- -T 3 -t 1 "https://api.github.com/repos/caddyserver/caddy/releases/latest" | grep "tag_name" | head -n 1 | awk -F ":" '{print $2}' | sed 's/\"//g;s/,//g;s/ //g'
@@ -1160,7 +1491,7 @@ add_config() {
     echo -e ""
     echo -e " ${GREEN}2.${PLAIN} VLESS-REALITY"
     echo -e ""
-    echo -e " ${GREEN}3.${PLAIN} VLESS-WS-TLS"
+    [[ "$IS_OPENWRT" != "true" ]] && echo -e " ${GREEN}3.${PLAIN} VLESS-WS-TLS"
     echo -e ""
     echo -e " ${GREEN}4.${PLAIN} Hysteria2"
     echo -e ""
@@ -1179,7 +1510,7 @@ add_config() {
     case "$type_choice" in
         1) add_ss ;;
         2) add_vless ;;
-        3) add_vless_ws_tls ;;
+        3) if [[ "$IS_OPENWRT" == "true" ]]; then echo -e "${RED}OpenWrt 模式不提供 Caddy 节点。${PLAIN}"; add_config; else add_vless_ws_tls; fi ;;
         4) add_hy2 ;;
         5) add_tuic ;;
         6) add_trojan ;;
@@ -1215,7 +1546,7 @@ add_ss() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -1329,7 +1660,7 @@ add_vless() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -1349,7 +1680,7 @@ add_vless() {
             break
         fi
     done
-    RANDOM=$(date +%s%N)
+    # Bash 内置 RANDOM 已提供随机值（OpenWrt 的 date 不保证支持 %N）。
     domains=("www.paypal.com" "www.prada.com" "www.loewe.com" "www.rolex.com" "www.cartier.com")
     random_sni=${domains[$RANDOM % ${#domains[@]}]}
     read -p "请输入SNI(回车随机 ${random_sni}): " sni
@@ -1530,7 +1861,7 @@ add_hy2() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -1605,7 +1936,7 @@ add_tuic() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -1703,7 +2034,7 @@ add_trojan() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -1724,7 +2055,7 @@ add_trojan() {
         fi
     done
     password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 40)
-    RANDOM=$(date +%s%N)
+    # Bash 内置 RANDOM 已提供随机值（OpenWrt 的 date 不保证支持 %N）。
     domains=("www.paypal.com" "www.prada.com" "www.loewe.com" "www.rolex.com" "www.cartier.com")
     random_sni=${domains[$RANDOM % ${#domains[@]}]}
     read -p "请输入SNI(回车随机 ${random_sni}): " sni
@@ -1806,7 +2137,7 @@ add_anytls() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -1827,7 +2158,7 @@ add_anytls() {
         fi
     done
     password=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 40)
-    RANDOM=$(date +%s%N)
+    # Bash 内置 RANDOM 已提供随机值（OpenWrt 的 date 不保证支持 %N）。
     domains=("www.paypal.com" "www.prada.com" "www.loewe.com" "www.rolex.com" "www.cartier.com")
     random_sni=${domains[$RANDOM % ${#domains[@]}]}
     read -p "请输入SNI(回车随机 ${random_sni}): " sni
@@ -1909,7 +2240,7 @@ add_socks() {
             continue
         fi
         if check_port_exists "$port"; then
-            echo -e "${RED}错误：端口 $port 已被其他节点占用，请换一个${PLAIN}"
+            echo -e "${RED}错误：端口 $port 已被${PORT_CONFLICT_REASON}占用，请换一个${PLAIN}"
             echo -e ""
             port=""
             continue
@@ -3163,7 +3494,7 @@ mod_trojan_menu() {
            fi 
            ;;
         5) 
-           RANDOM=$(date +%s%N)
+           # 使用 Bash 内置 RANDOM。
            domains=("www.paypal.com" "www.prada.com" "www.loewe.com" "www.rolex.com" "www.cartier.com")
            random_sni=${domains[$RANDOM % ${#domains[@]}]}
            read -p "请输入SNI(回车随机 ${random_sni}): " sni
@@ -3244,7 +3575,7 @@ mod_anytls_menu() {
            fi 
            ;;
         5) 
-           RANDOM=$(date +%s%N)
+           # 使用 Bash 内置 RANDOM。
            domains=("www.paypal.com" "www.prada.com" "www.loewe.com" "www.rolex.com" "www.cartier.com")
            random_sni=${domains[$RANDOM % ${#domains[@]}]}
            read -p "请输入SNI(回车随机 ${random_sni}): " sni
@@ -3262,6 +3593,10 @@ mod_anytls_menu() {
 }
 
 mod_vless_ws_menu() {
+    if [[ "$IS_OPENWRT" == "true" ]]; then
+        echo -e "${RED}OpenWrt 模式不支持修改依赖 Caddy 的节点。${PLAIN}"
+        return 1
+    fi
     local idx=$1
     local tag=$(jq -r ".inbounds[$idx].tag" $CONFIG_FILE)
     echo -e "${CYAN}>>> 更改: ${tag} ${PLAIN}"
@@ -3466,7 +3801,7 @@ mod_vless_menu() {
            show_vless_info "$idx" "密钥已更新" "$pub" 
            ;;
         5) 
-           RANDOM=$(date +%s%N)
+           # 使用 Bash 内置 RANDOM。
            current_sni=$(jq -r ".inbounds[$idx].tls.server_name" $CONFIG_FILE)
            domains=("www.paypal.com" "www.prada.com" "www.loewe.com" "www.rolex.com" "www.cartier.com")
            available=()
@@ -3816,7 +4151,7 @@ del_config() {
 
         # 7. 清理 tc 限速规则
         dev=$(ip route 2>/dev/null | grep default | head -n1 | awk '{print $5}')
-        if [[ -n "$dev" ]]; then
+        if [[ "$IS_OPENWRT" != "true" && -n "$dev" ]]; then
             tc filter del dev $dev parent 1:0 protocol ip prio 1 u32 match ip sport $del_port 0xffff >/dev/null 2>&1
             tc class del dev $dev parent 1:1 classid 1:$(printf "%x" $del_port) >/dev/null 2>&1
         fi
@@ -3831,7 +4166,7 @@ del_config() {
         fi
 
         # 10. 如果是 VLESS-WS-TLS，只清理该节点对应的 site 文件
-        if [[ "$del_transport" == "ws" ]]; then
+        if [[ "$IS_OPENWRT" != "true" && "$del_transport" == "ws" ]]; then
             old_site=$(find_caddy_site_by_port "$del_port")
             if [[ -n "$old_site" && -f "$old_site" ]]; then
                 rm -f "$old_site"
@@ -3925,7 +4260,7 @@ show_traffic() {
     echo -e ""
     echo -e " ${GREEN}2.${PLAIN} 设置流量限制"
     echo -e ""
-    echo -e " ${GREEN}3.${PLAIN} 设置端口限速"
+    [[ "$IS_OPENWRT" != "true" ]] && echo -e " ${GREEN}3.${PLAIN} 设置端口限速"
     echo -e ""
     echo -e " ${GREEN}4.${PLAIN} 端口管理"
     echo -e ""
@@ -3952,7 +4287,7 @@ show_traffic() {
         case "$c" in
             1) [[ -t 0 && -t 1 ]] && refresh_traffic_values "$count" ;;
             2) set_traffic_quota; return ;;
-            3) set_port_limit; return ;;
+            3) if [[ "$IS_OPENWRT" == "true" ]]; then echo -e "${YELLOW}OpenWrt 上暂不启用 tc 限速，以免与 SQM/QoS 冲突。${PLAIN}"; show_traffic; else set_port_limit; fi; return ;;
             4) manage_inbound_port; return ;;
             5) reset_traffic_menu; return ;;
             6) setup_tg_notify; return ;;
@@ -4154,12 +4489,14 @@ set_traffic_quota() {
     if [[ "$gb" == "0" ]]; then
         rm -f "$WORKDIR/limit_${port}.conf"
         sync_inbound_block "$port"
+        sync_openwrt_firewall_ports
         echo -e "${YELLOW}已取消限制${PLAIN}"
     else
         echo "$gb" > "$WORKDIR/limit_${port}.conf"
         ensure_block_chain
         ensure_monitor_timer
         sync_inbound_block "$port"
+        sync_openwrt_firewall_ports
 
         echo -e "${GREEN}设置完成 (已启动后台自动监控)${PLAIN}"
     fi
@@ -4196,7 +4533,18 @@ if [[ "$1" == "monitor" ]]; then
     exit 0
 fi
 
+if [[ "$1" == "monitor_loop" ]]; then
+    while true; do
+        /bin/bash "$(readlink -f "${BASH_SOURCE[0]}")" monitor
+        sleep 10
+    done
+fi
+
 set_port_limit() {
+    if [[ "$IS_OPENWRT" == "true" ]]; then
+        echo -e "${YELLOW}OpenWrt 上暂不启用 tc 限速，以免与 SQM/QoS 冲突。${PLAIN}"
+        return 1
+    fi
     echo -e "${CYAN}------------ 设置端口限速 ------------${PLAIN}"
     count=$(jq '.inbounds | length' $CONFIG_FILE)
     echo -e ""
@@ -4300,6 +4648,7 @@ reset_traffic_menu() {
         nft add rule inet singbox_stats input_counter udp dport $port counter
         nft add rule inet singbox_stats output_counter udp sport $port counter
         sync_inbound_block "$port"
+        sync_openwrt_firewall_ports
         echo -e "${GREEN}已清零${PLAIN}"
         echo -e "" 
         read -n 1 -s -r -p "按键返回..."
@@ -4343,6 +4692,7 @@ sb_service_mgr() {
     echo -e ""
     case $o in 
         1) 
+            [[ "$IS_OPENWRT" == "true" ]] && rm -f "$WORKDIR/.manual_service_stop"
             systemctl start sing-box
             echo -e "${GREEN}服务已启动${PLAIN}"
             echo -e ""
@@ -4353,6 +4703,7 @@ sb_service_mgr() {
             ;; 
         2) 
             systemctl stop sing-box
+            [[ "$IS_OPENWRT" == "true" ]] && touch "$WORKDIR/.manual_service_stop"
             echo -e "${RED}服务已停止${PLAIN}"
             echo -e ""
             read -n 1 -s -r -p "按任意键返回..."
@@ -4361,6 +4712,7 @@ sb_service_mgr() {
             sb_service_mgr 
             ;; 
         3) 
+            [[ "$IS_OPENWRT" == "true" ]] && rm -f "$WORKDIR/.manual_service_stop"
             systemctl restart sing-box
             echo -e "${GREEN}服务已重启${PLAIN}"
             echo -e ""
@@ -4398,6 +4750,10 @@ script_mgr() {
     echo -e ""
     case "$o" in
         1) 
+             if [[ "$IS_OPENWRT" == "true" ]]; then
+                 echo -e "${YELLOW}OpenWrt 上不修改全局队列算法，以免影响 SQM/QoS。${PLAIN}"
+                 return 1
+             fi
              if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf; then echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf; fi
              if ! grep -q "net.ipv4.tcp_congestion_control=bbr" /etc/sysctl.conf; then echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf; fi
              sysctl -p >/dev/null 2>&1
@@ -4406,27 +4762,39 @@ script_mgr() {
         2) 
             echo -e "${GREEN}正在更新脚本...${PLAIN}"
             echo -e ""
-            # [Bug9 Fix] 覆盖真实运行路径（而不是当前工作目录下的 singbox.sh），同时刷新 /usr/bin/sb 软链
+            # 覆盖真实运行路径；OpenWrt 仅刷新独立实例的快捷命令。
             current_script=$(readlink -f "${BASH_SOURCE[0]}")
             if [[ -z "$current_script" ]]; then
                 current_script="$(pwd)/singbox.sh"
             fi
             tmp_script="${current_script}.new"
-            if wget -N --no-check-certificate -O "$tmp_script" "https://raw.githubusercontent.com/SHINYUZ/sing-box/main/singbox.sh" \
+            if { if [[ "$IS_OPENWRT" == "true" ]]; then
+                     curl -fL --retry 2 -o "$tmp_script" "https://raw.githubusercontent.com/SHINYUZ/sing-box/main/singbox.sh"
+                 else
+                     wget -N --no-check-certificate -O "$tmp_script" "https://raw.githubusercontent.com/SHINYUZ/sing-box/main/singbox.sh"
+                 fi; } \
                && [[ -s "$tmp_script" ]] \
-               && head -n 1 "$tmp_script" | grep -q "^#!"; then
+               && head -n 1 "$tmp_script" | grep -q "^#!" \
+               && /bin/bash -n "$tmp_script" \
+               && { [[ "$IS_OPENWRT" != "true" ]] ||
+                    { grep -q 'OPENWRT_SERVICE="singbox-nodes"' "$tmp_script" &&
+                      grep -q 'WORKDIR="/etc/singbox-nodes"' "$tmp_script"; }; }; then
                 mv "$tmp_script" "$current_script"
                 chmod +x "$current_script"
-                # 保证 /usr/bin/sb 仍然指向真实脚本
-                ln -sf "$current_script" /usr/bin/sb
-                chmod +x /usr/bin/sb
+                if [[ -f "$WORKDIR/.shortcut_fixed" && "$(readlink -f "$SB_SHORTCUT")" == "$current_script" ]]; then
+                    ln -sf "$current_script" "$SB_SHORTCUT"
+                fi
                 echo -e "${GREEN}更新成功！正在重启脚本...${PLAIN}"
                 echo -e ""
                 sleep 1
                 exec /bin/bash "$current_script"
             else
                 rm -f "$tmp_script"
-                echo -e "${RED}更新失败！请检查网络连接，或手动下载脚本。${PLAIN}"
+                if [[ "$IS_OPENWRT" == "true" ]]; then
+                    echo -e "${RED}更新失败：下载、语法检查未通过，或 GitHub 脚本尚未包含 OpenWrt 适配。${PLAIN}"
+                else
+                    echo -e "${RED}更新失败！请检查网络连接，或手动下载脚本。${PLAIN}"
+                fi
                 echo -e ""
                 read -n 1 -s -r -p "按任意键返回..."
                 echo -e ""
@@ -4446,19 +4814,46 @@ uninstall() {
     read -p "确认卸载? (y/n): " c
     if [[ "$c" == "y" ]]; then
         echo -e "" 
+        if [[ "$IS_OPENWRT" == "true" ]]; then
+            local section fw_changed=false
+            if [[ -n "$(uci changes firewall 2>/dev/null)" ]]; then
+                echo -e "${YELLOW}防火墙还有未提交的其他修改；为避免一起提交，已取消卸载。请先自行处理这些修改。${PLAIN}"
+                return 1
+            fi
+            if [[ -f "$WORKDIR/.script_openwrt_monitor" ]]; then
+                "/etc/init.d/$OPENWRT_MONITOR_SERVICE" stop >/dev/null 2>&1
+                "/etc/init.d/$OPENWRT_MONITOR_SERVICE" disable >/dev/null 2>&1
+                rm -f "/etc/init.d/$OPENWRT_MONITOR_SERVICE"
+            fi
+            for section in $(uci -q show firewall | sed -n 's/^firewall\.\(sbn_node_[0-9]*\)=rule$/\1/p'); do
+                if [[ "$(uci -q get "firewall.${section}.name")" == "singbox-nodes port ${section#sbn_node_}" ]]; then
+                    uci -q delete "firewall.$section" || return 1
+                    fw_changed=true
+                fi
+            done
+            if [[ "$fw_changed" == "true" ]]; then
+                uci commit firewall && /etc/init.d/firewall reload || return 1
+            fi
+        fi
         
         # 1. 停止并禁用 Sing-box 服务
         systemctl stop sing-box
         systemctl disable sing-box
         
         # 2. 删除 Sing-box 核心文件、配置和证书
-        rm -rf $WORKDIR
-        rm -f /etc/systemd/system/sing-box.service
-        rm -f /usr/bin/sb  # 此时删除快捷方式不影响上面的 current_script 变量
+        rm -rf "$WORKDIR"
+        if [[ "$IS_OPENWRT" == "true" ]]; then
+            rm -f "/etc/init.d/$OPENWRT_SERVICE"
+        else
+            rm -f /etc/systemd/system/sing-box.service
+        fi
+        if [[ "$(readlink -f "$SB_SHORTCUT")" == "$current_script" ]]; then
+            rm -f "$SB_SHORTCUT"
+        fi
         rm -f "$WORKDIR/.shortcut_fixed"
         
         # 3. 如果安装了 Caddy，一并清理
-        if [[ -f "$CADDY_BIN" ]]; then
+        if [[ "$IS_OPENWRT" != "true" && -f "$CADDY_BIN" ]]; then
             systemctl stop caddy
             systemctl disable caddy
             rm -f /etc/systemd/system/caddy.service
@@ -4469,6 +4864,7 @@ uninstall() {
         
         # 4. 清理防火墙规则
         nft delete table inet singbox_stats >/dev/null 2>&1
+        nft delete table inet sb_block >/dev/null 2>&1
         
         # 5. 清理定时任务
         # 使用刚才保存的 current_script 变量
@@ -4476,10 +4872,12 @@ uninstall() {
              crontab -l 2>/dev/null | grep -v "$current_script" | crontab -
         fi
 
-        systemctl disable --now singbox-traffic.timer >/dev/null 2>&1
-        rm -f "$MONITOR_SERVICE"
-        rm -f "$MONITOR_TIMER"
-        systemctl daemon-reload
+        if [[ "$IS_OPENWRT" != "true" ]]; then
+            systemctl disable --now singbox-traffic.timer >/dev/null 2>&1
+            rm -f "$MONITOR_SERVICE"
+            rm -f "$MONITOR_TIMER"
+            systemctl daemon-reload
+        fi
 
         echo -e "" 
         echo -e "${GREEN}卸载完成 (全部清理)${PLAIN}"
@@ -4488,7 +4886,7 @@ uninstall() {
         # 6. 删除脚本自身
         # 双重保险：既删除计算出的路径，也尝试删除当前目录下的同名文件
         rm -f "$current_script"
-        rm -f "singbox.sh" 
+        if [[ "$IS_OPENWRT" != "true" ]]; then rm -f "singbox.sh"; fi
         
         exit 0
     else
@@ -4508,6 +4906,7 @@ if [[ "$1" == "reset_port_exec" ]]; then
         exit 1
     fi
     sync_inbound_block "$2"
+    sync_openwrt_firewall_ports
     send_tg_msg "🔔 [流量重置] 节点 $3 ($2) 已自动重置"
     exit 0
 fi
@@ -4641,7 +5040,11 @@ menu() {
         if ensure_monitor_timer; then
             MONITOR_INITIALIZED=true
         else
-            echo -e "${YELLOW}警告：流量监控定时任务未能启动，重启后需检查 singbox-traffic.timer${PLAIN}"
+            if [[ "$IS_OPENWRT" == "true" ]]; then
+                echo -e "${YELLOW}警告：流量监控服务未能启动，请检查 $OPENWRT_MONITOR_SERVICE。${PLAIN}"
+            else
+                echo -e "${YELLOW}警告：流量监控定时任务未能启动，重启后需检查 singbox-traffic.timer${PLAIN}"
+            fi
         fi
     fi
     show_banner
@@ -4688,8 +5091,8 @@ menu() {
     esac
 }
 
-# 判断当前脚本是不是以 "sb" 这个名字运行的
-if [[ "$0" == *"/sb" ]]; then
+# 判断当前脚本是不是通过快捷命令运行的。
+if [[ "$0" == *"/sb" || "$0" == *"/sbn" ]]; then
     echo -e ""
 fi
 
