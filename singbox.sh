@@ -33,7 +33,6 @@ if [[ "$IS_OPENWRT" == "true" ]]; then
     PK_FILE="$WORKDIR/vless_pk.conf"
     TG_CONF="$WORKDIR/tg_notify.conf"
     SB_BIN="$WORKDIR/sing-box"
-    SB_SHORTCUT="/usr/bin/sbn"
 fi
 
 # --- 颜色定义 ---
@@ -668,6 +667,11 @@ create_shortcut() {
             chmod +x "$SB_SHORTCUT"
         fi
     fi
+    # 清理此前 OpenWrt 版本创建的 sbn 软链；只删除指向本脚本的那条。
+    if [[ "$IS_OPENWRT" == "true" && -L /usr/bin/sbn &&
+          "$(readlink -f /usr/bin/sbn)" == "$current" ]]; then
+        rm -f /usr/bin/sbn
+    fi
 }
 
 get_random_port() {
@@ -702,7 +706,7 @@ show_banner() {
     echo -e " sing-box: ${s}"
     echo -e ""
     if [[ "$IS_OPENWRT" == "true" ]]; then
-        echo -e " 独立实例: ${CYAN}$OPENWRT_SERVICE${PLAIN}（快捷命令 sbn）"
+        echo -e " 独立实例: ${CYAN}$OPENWRT_SERVICE${PLAIN}（快捷命令 sb）"
         echo -e ""
     fi
     echo -e "${GREEN}======================================================${PLAIN}"
@@ -991,7 +995,7 @@ get_padding() {
 }
 
 ensure_monitor_timer() {
-    # 使用 BASH_SOURCE 而非 $0，兼容 Debian 的 sb 与 OpenWrt 的 sbn 软链。
+    # 使用 BASH_SOURCE 而非 $0，兼容通过 sb 软链调用。
     local self_path
     self_path=$(readlink -f "${BASH_SOURCE[0]}")
     if [[ "$IS_OPENWRT" == "true" ]]; then
@@ -4850,6 +4854,10 @@ uninstall() {
         if [[ "$(readlink -f "$SB_SHORTCUT")" == "$current_script" ]]; then
             rm -f "$SB_SHORTCUT"
         fi
+        if [[ "$IS_OPENWRT" == "true" && -L /usr/bin/sbn &&
+              "$(readlink -f /usr/bin/sbn)" == "$current_script" ]]; then
+            rm -f /usr/bin/sbn
+        fi
         rm -f "$WORKDIR/.shortcut_fixed"
         
         # 3. 如果安装了 Caddy，一并清理
@@ -5092,7 +5100,7 @@ menu() {
 }
 
 # 判断当前脚本是不是通过快捷命令运行的。
-if [[ "$0" == *"/sb" || "$0" == *"/sbn" ]]; then
+if [[ "$0" == *"/sb" ]]; then
     echo -e ""
 fi
 
