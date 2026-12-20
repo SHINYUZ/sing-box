@@ -207,7 +207,27 @@ get_latest_version() {
     wget -qO- -T 3 -t 1 "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | grep "tag_name" | head -n 1 | awk -F ":" '{print $2}' | sed 's/\"//g;s/,//g;s/ //g'
 }
 
+# 首次安装只对已列出的 Debian 版本使用固定核心版本；其他系统保持原有最新版本策略。
+get_initial_sb_version() {
+    local os_id="" os_version=""
+    if [[ -r /etc/os-release ]]; then
+        os_id=$( . /etc/os-release; printf '%s' "$ID" )
+        os_version=$( . /etc/os-release; printf '%s' "$VERSION_ID" )
+    fi
+    if [[ "$os_id" == "debian" ]]; then
+        case "${os_version%%.*}" in
+            11) echo "v1.12.14" ;;
+            12) echo "v1.13.12" ;;
+            13) echo "v1.14.10" ;;
+            *) echo -e "${RED}未配置 Debian ${os_version} 的首次安装核心版本，请更新脚本。${PLAIN}" >&2; return 1 ;;
+        esac
+    else
+        get_latest_version
+    fi
+}
+
 check_dependencies() {
+    SB_FRESH_INSTALL=false
     # ==========================================
     # 1. 强力安装 jq (修复部分机器安装失败问题)
     # ==========================================
@@ -297,21 +317,21 @@ check_dependencies() {
         esac
         
         # 2. 智能版本检测与策略选择
-        echo -e "正在检测网络环境与最新版本..."
+        echo -e "正在选择首次安装的核心版本..."
         echo -e ""  # [空行]
         
-        ONLINE_TAG=$(get_latest_version)
+        ONLINE_TAG=$(get_initial_sb_version) || exit 1
         
         if [[ -n "$ONLINE_TAG" ]]; then
             # 情况A: 成功获取到最新版本
             TAG="$ONLINE_TAG"
-            echo -e "检测到最新版本: ${GREEN}${TAG}${PLAIN}"
+            echo -e "选定版本: ${GREEN}${TAG}${PLAIN}"
             echo -e ""  # [空行]
             echo -e "网络策略: ${GREEN}优先官方源${PLAIN}"
             echo -e ""  # [空行]
             USE_MIRROR_FIRST=false
         else
-            # 情况B: 获取失败 (IPv6 Only / API不通)
+            # 非 Debian 系统获取最新版本失败时沿用保底版本
             TAG="v1.12.14" # 保底版本
             echo -e "${YELLOW}无法连接 GitHub API，切换至保底版本: ${TAG}${PLAIN}"
             echo -e ""  # [空行]
@@ -366,19 +386,28 @@ check_dependencies() {
 
         # 5. 解压安装
         echo -e "${GREEN}下载成功，正在安装...${PLAIN}"
-        tar -zxvf sb.tar.gz -C $WORKDIR >/dev/null 2>&1
+        if ! tar -zxvf sb.tar.gz -C "$WORKDIR" >/dev/null 2>&1; then
+            echo -e "${RED}解压失败，未安装 sing-box。${PLAIN}"
+            rm -f sb.tar.gz
+            exit 1
+        fi
         
         # 智能查找解压后的目录
         EXTRACTED_DIR=$(tar -tf sb.tar.gz | head -1 | cut -f1 -d"/")
         if [[ -d "$WORKDIR/$EXTRACTED_DIR" && -f "$WORKDIR/$EXTRACTED_DIR/sing-box" ]]; then
-            mv "$WORKDIR/$EXTRACTED_DIR/sing-box" $SB_BIN
+            mv "$WORKDIR/$EXTRACTED_DIR/sing-box" "$SB_BIN"
         else
             echo -e "${RED}解压出错：找不到 sing-box 二进制文件${PLAIN}"
             rm -rf sb.tar.gz
             exit 1
         fi
         
-        chmod +x $SB_BIN
+        chmod +x "$SB_BIN"
+        if ! "$SB_BIN" version >/dev/null 2>&1; then
+            echo -e "${RED}所选 sing-box 核心无法在本机运行，安装已中止。${PLAIN}"
+            rm -f "$SB_BIN" sb.tar.gz
+            exit 1
+        fi
         rm -rf sb.tar.gz $WORKDIR/sing-box-*
         rm -f $WORKDIR/geosite.db $WORKDIR/geoip.db
         
@@ -399,9 +428,7 @@ EOF
         systemctl daemon-reload
         systemctl enable sing-box >/dev/null 2>&1
         
-        echo -e ""  # [空行]
-        echo -e "${GREEN}sing-box 安装完成!${PLAIN}"
-        echo -e ""
+        SB_FRESH_INSTALL=true
     fi
     
     # --- 配置文件检查 ---
@@ -441,7 +468,23 @@ EOF
     fi
 
     if ! systemctl is-active --quiet sing-box; then
-        systemctl start sing-box >/dev/null 2>&1
+        if ! systemctl start sing-box; then
+            echo -e "${RED}sing-box 服务启动失败，请查看日志：${PLAIN}"
+            journalctl -u sing-box -n 30 --no-pager
+            return 1
+        fi
+        sleep 1
+        if ! systemctl is-active --quiet sing-box; then
+            echo -e "${RED}sing-box 服务启动后退出，请查看日志：${PLAIN}"
+            journalctl -u sing-box -n 30 --no-pager
+            return 1
+        fi
+    fi
+
+    if [[ "$SB_FRESH_INSTALL" == "true" ]]; then
+        echo -e ""
+        echo -e "${GREEN}sing-box 安装完成，核心运行和服务状态正常！${PLAIN}"
+        echo -e ""
     fi
     
     init_nftables
@@ -533,7 +576,7 @@ sync_inbound_block() {
     if [[ -f "$WORKDIR/limit_${port}.conf" ]]; then
         limit=$(cat "$WORKDIR/limit_${port}.conf")
         if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 )); then
-            read -r rx tx <<< "$(get_port_traffic "$port")"
+            read -r rx tx <<< "$(get_quota_traffic "$port")"
             total=$((rx + tx))
             if (( total >= limit * 1024 * 1024 * 1024 )); then
                 close_inbound_port_rules "$port"
@@ -622,7 +665,7 @@ init_nftables() {
                 if [[ -f "$WORKDIR/limit_${port}.conf" ]]; then
                     limit=$(cat "$WORKDIR/limit_${port}.conf")
                     if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit > 0 )); then
-                        read -r rx tx <<< "$(get_port_traffic "$port")"
+                        read -r rx tx <<< "$(get_quota_traffic "$port")"
                         (( rx + tx >= limit * 1024 * 1024 * 1024 )) && quota_reached=true
                     fi
                 fi
@@ -658,6 +701,25 @@ get_port_traffic() {
     rx=$(( ${rx_tcp:-0} + ${rx_udp:-0} ))
     tx=$(( ${tx_tcp:-0} + ${tx_udp:-0} ))
     echo "${rx:-0} ${tx:-0}"
+}
+
+# 限额只统计上次自动重置后的流量；页面仍使用 get_port_traffic 显示累计值。
+get_quota_traffic() {
+    local port=$1 rx tx base_rx=0 base_tx=0 baseline_file
+    baseline_file="$WORKDIR/quota_baseline_${port}.conf"
+    read -r rx tx <<< "$(get_port_traffic "$port")"
+    if [[ -f "$baseline_file" ]]; then
+        read -r base_rx base_tx < "$baseline_file"
+        [[ "$base_rx" =~ ^[0-9]+$ ]] || base_rx=0
+        [[ "$base_tx" =~ ^[0-9]+$ ]] || base_tx=0
+    fi
+    # nftables 在系统重启或手动清零后会重新从 0 计数。
+    if (( rx < base_rx || tx < base_tx )); then
+        base_rx=0
+        base_tx=0
+        printf '0 0\n' > "$baseline_file"
+    fi
+    printf '%s %s\n' "$((rx - base_rx))" "$((tx - base_tx))"
 }
 
 format_bytes() {
@@ -761,6 +823,7 @@ migrate_port_resources() {
     [[ -f "$WORKDIR/limit_${old_port}.conf" ]] && mv "$WORKDIR/limit_${old_port}.conf" "$WORKDIR/limit_${new_port}.conf"
     [[ -f "$WORKDIR/limit_rate_${old_port}.conf" ]] && mv "$WORKDIR/limit_rate_${old_port}.conf" "$WORKDIR/limit_rate_${new_port}.conf"
     [[ -f "$WORKDIR/manual_block_${old_port}.conf" ]] && mv "$WORKDIR/manual_block_${old_port}.conf" "$WORKDIR/manual_block_${new_port}.conf"
+    [[ -f "$WORKDIR/quota_baseline_${old_port}.conf" ]] && mv "$WORKDIR/quota_baseline_${old_port}.conf" "$WORKDIR/quota_baseline_${new_port}.conf"
 
     # 2. 清理旧端口的 nftables 计数器（新端口会在 init_nftables 时自动补上）
     if nft list table inet singbox_stats >/dev/null 2>&1; then
@@ -831,97 +894,140 @@ validate_new_tag() {
 update_sb_core() {
     echo -e "${CYAN}>>> 开始检查 sing-box 核心版本...${PLAIN}"
     echo -e "" # 空一行
-    
-    ARCH=$(uname -m)
-    case $ARCH in
+
+    local arch cputype tag current_ver confirm ver_no_v filename url_official url_mirror
+    local update_dir candidate backup_dir backup_bin was_active=false new_bin
+    arch=$(uname -m)
+    case "$arch" in
         x86_64) cputype="amd64" ;;
         aarch64) cputype="arm64" ;;
-        *) echo -e "${RED}错误：不支持的系统架构 ($ARCH)${PLAIN}"; return ;;
+        *) echo -e "${RED}错误：不支持的系统架构 ($arch)${PLAIN}"; return 1 ;;
     esac
 
-    # 1. 获取最新版本
-    TAG=$(get_latest_version)
-    if [[ -z "$TAG" ]]; then
+    tag=$(get_latest_version)
+    if [[ -z "$tag" ]]; then
         echo -e "${RED}错误：无法获取最新版本信息，请检查网络或稍后再试。${PLAIN}"
-        return
+        return 1
     fi
 
-    CURRENT_VER=$($SB_BIN version | head -n 1 | awk '{print $3}')
-    echo -e "当前版本: ${YELLOW}${CURRENT_VER}${PLAIN}"
+    current_ver=$("$SB_BIN" version | head -n 1 | awk '{print $3}')
+    echo -e "当前版本: ${YELLOW}${current_ver}${PLAIN}"
     echo -e "" # 空一行
-    echo -e "最新版本: ${GREEN}${TAG}${PLAIN}"
-    echo -e "" # 空一行
-    
-    read -p "是否确认更新? (y/n): " confirm
+    echo -e "最新版本: ${GREEN}${tag}${PLAIN}"
     echo -e "" # 空一行
 
+    read -p "是否确认更新? (y/n): " confirm
+    echo -e "" # 空一行
     if [[ "$confirm" != "y" ]]; then
         echo -e "${YELLOW}已取消${PLAIN}"
         return
     fi
-    
-    echo -e "${YELLOW}正在停止服务...${PLAIN}"
-    echo -e "" # 空一行
-    systemctl stop sing-box
 
-    # 2. 准备下载
-    VER_NO_V="${TAG#v}"
-    FILENAME="sing-box-${VER_NO_V}-linux-${cputype}.tar.gz"
-    URL_OFFICIAL="https://github.com/SagerNet/sing-box/releases/download/${TAG}/${FILENAME}"
-    URL_MIRROR="https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases/download/${TAG}/${FILENAME}"
+    # 下载和检查新核心时不停止旧服务，避免网络故障中断当前节点。
+    ver_no_v="${tag#v}"
+    filename="sing-box-${ver_no_v}-linux-${cputype}.tar.gz"
+    url_official="https://github.com/SagerNet/sing-box/releases/download/${tag}/${filename}"
+    url_mirror="https://gh-proxy.com/https://github.com/SagerNet/sing-box/releases/download/${tag}/${filename}"
+    update_dir=$(mktemp -d "$WORKDIR/.core-update.XXXXXX") || return 1
 
-    mkdir -p "$WORKDIR/tmp_update"
-    DOWNLOAD_SUCCESS=0
-
-    # 3. 下载流程 (官方 -> 镜像)
     echo -e "${CYAN}正在下载...${PLAIN}"
     echo -e "" # 空一行
-    
-    wget -T 5 -t 1 -O "$WORKDIR/tmp_update/sb.tar.gz" "$URL_OFFICIAL" >/dev/null 2>&1
-    if [ $? -eq 0 ]; then
-        DOWNLOAD_SUCCESS=1
-    else
+    if ! wget -T 5 -t 1 -O "$update_dir/sb.tar.gz" "$url_official" >/dev/null 2>&1; then
         echo -e "${YELLOW}官方源失败，尝试镜像源...${PLAIN}"
         echo -e ""
-        wget -T 15 -t 2 -O "$WORKDIR/tmp_update/sb.tar.gz" "$URL_MIRROR"
-        if [ $? -eq 0 ]; then
-            DOWNLOAD_SUCCESS=1
+        if ! wget -T 15 -t 2 -O "$update_dir/sb.tar.gz" "$url_mirror"; then
+            echo -e "${RED}下载失败，旧核心和服务未受影响。${PLAIN}"
+            rm -rf -- "$update_dir"
+            return 1
+        fi
+    fi
+    if ! tar -xzf "$update_dir/sb.tar.gz" -C "$update_dir"; then
+        echo -e "${RED}解压失败，旧核心和服务未受影响。${PLAIN}"
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+    candidate="$update_dir/sing-box-${ver_no_v}-linux-${cputype}/sing-box"
+    if [[ ! -f "$candidate" ]]; then
+        echo -e "${RED}压缩包中找不到预期的核心文件，旧服务未受影响。${PLAIN}"
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+    chmod +x "$candidate"
+    if ! "$candidate" version >/dev/null 2>&1; then
+        echo -e "${RED}新核心无法在本机运行，旧服务未受影响。${PLAIN}"
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+    if ! (cd "$WORKDIR" && "$candidate" check -c "$CONFIG_FILE"); then
+        echo -e "${RED}当前配置与新核心不兼容，旧服务未受影响。${PLAIN}"
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+
+    # 保留旧核心和配置的持久备份；更新不修改配置，回滚时只恢复核心。
+    backup_dir="$WORKDIR/core-backups/$(date +%Y%m%d-%H%M%S)-$$"
+    if ! install -d -m 700 "$WORKDIR/core-backups" || ! mkdir -m 700 "$backup_dir" || ! cp -p "$SB_BIN" "$backup_dir/sing-box" || ! cp -p "$CONFIG_FILE" "$backup_dir/config.json"; then
+        echo -e "${RED}备份失败，旧核心和服务未受影响。${PLAIN}"
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+    backup_bin="$backup_dir/sing-box"
+    if systemctl is-active --quiet sing-box; then was_active=true; fi
+    if [[ "$was_active" == "true" ]] && ! systemctl stop sing-box; then
+        echo -e "${RED}无法停止旧服务，取消更新。备份位于: $backup_dir${PLAIN}"
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+
+    new_bin="$WORKDIR/.sing-box.new.$$"
+    if ! cp -p "$candidate" "$new_bin" || ! mv -f "$new_bin" "$SB_BIN"; then
+        echo -e "${RED}替换核心失败，正在恢复旧版本...${PLAIN}"
+        rm -f "$new_bin"
+        if cp -p "$backup_bin" "$new_bin" && mv -f "$new_bin" "$SB_BIN"; then
+            if [[ "$was_active" == "true" ]] && ! systemctl start sing-box; then
+                echo -e "${RED}旧核心已恢复，但服务未启动，请检查日志。${PLAIN}"
+                journalctl -u sing-box -n 30 --no-pager
+            fi
+        else
+            echo -e "${RED}自动恢复旧核心失败！请使用备份手动恢复：$backup_dir${PLAIN}"
+        fi
+        rm -rf -- "$update_dir"
+        return 1
+    fi
+
+    if [[ "$was_active" == "true" ]]; then
+        local start_ok=true
+        if ! systemctl start sing-box; then
+            echo -e "${RED}新核心启动失败，正在回滚...${PLAIN}"
+            start_ok=false
+        else
+            sleep 2
+        fi
+        if [[ "$start_ok" != "true" ]] || ! systemctl is-active --quiet sing-box; then
+            journalctl -u sing-box -n 20 --no-pager
+            systemctl stop sing-box >/dev/null 2>&1
+            if cp -p "$backup_bin" "$new_bin" && mv -f "$new_bin" "$SB_BIN"; then
+                if systemctl start sing-box && systemctl is-active --quiet sing-box; then
+                    echo -e "${YELLOW}已恢复旧核心和服务。备份位于: $backup_dir${PLAIN}"
+                else
+                    echo -e "${RED}旧核心已恢复，但服务仍未启动！请检查日志：$backup_dir${PLAIN}"
+                    journalctl -u sing-box -n 30 --no-pager
+                fi
+            else
+                echo -e "${RED}自动恢复旧核心失败！请使用备份手动恢复：$backup_dir${PLAIN}"
+            fi
+            rm -rf -- "$update_dir"
+            return 1
         fi
     fi
 
-    if [ $DOWNLOAD_SUCCESS -eq 0 ]; then
-        echo -e "${RED}下载失败，正在恢复服务...${PLAIN}"
-        rm -rf "$WORKDIR/tmp_update"
-        systemctl start sing-box
-        return
+    rm -rf -- "$update_dir"
+    echo -e "${GREEN}核心更新成功。旧核心与配置备份: $backup_dir${PLAIN}"
+    echo -e "" # 空一行
+    if [[ "$was_active" != "true" ]]; then
+        echo -e "${YELLOW}服务原本未运行，更新后保持停止；未进行在线启动验证。${PLAIN}"
+        echo -e ""
     fi
-
-    echo -e "${CYAN}正在安装...${PLAIN}"
-    echo -e "" # 空一行
-    
-    tar -zxvf "$WORKDIR/tmp_update/sb.tar.gz" -C "$WORKDIR/tmp_update" >/dev/null 2>&1
-    
-    # 查找并替换文件
-    if [[ -d "$WORKDIR/tmp_update/sing-box-${VER_NO_V}-linux-${cputype}" ]]; then
-        cp -f "$WORKDIR/tmp_update/sing-box-${VER_NO_V}-linux-${cputype}/sing-box" "$SB_BIN"
-    else
-        DIR_NAME=$(tar -tf "$WORKDIR/tmp_update/sb.tar.gz" | head -1 | cut -f1 -d"/")
-        cp -f "$WORKDIR/tmp_update/$DIR_NAME/sing-box" "$SB_BIN"
-    fi
-
-    chmod +x "$SB_BIN"
-    rm -rf "$WORKDIR/tmp_update"
-    
-    echo -e "${GREEN}更新成功，正在重启服务...${PLAIN}"
-    echo -e "" # 空一行
-    
-    systemctl start sing-box
-    sleep 1
-    
-    NEW_VER=$($SB_BIN version | head -n 1 | awk '{print $3}')
-    echo -e "当前运行版本: ${GREEN}${NEW_VER}${PLAIN}"
-    echo -e "" # 空一行
-    
     read -n 1 -s -r -p "按任意键返回..."
     echo -e ""
     echo -e ""
@@ -3678,6 +3784,7 @@ del_config() {
         rm -f "$WORKDIR/manual_block_${del_port}.conf"
         rm -f "$WORKDIR/limit_${del_port}.conf"
         rm -f "$WORKDIR/limit_rate_${del_port}.conf"
+        rm -f "$WORKDIR/quota_baseline_${del_port}.conf"
 
         # 4. 清理 nftables 计数器规则
         if nft list table inet singbox_stats >/dev/null 2>&1; then
@@ -3781,7 +3888,9 @@ show_traffic() {
             if [[ -f "$WORKDIR/limit_${port}.conf" ]]; then
                 limit=$(cat "$WORKDIR/limit_${port}.conf")
                 l_bytes=$((limit * 1024 * 1024 * 1024))
-                if [[ $total -ge $l_bytes ]]; then
+                read quota_rx quota_tx <<< "$(get_quota_traffic "$port")"
+                quota_total=$((quota_rx + quota_tx))
+                if [[ $quota_total -ge $l_bytes ]]; then
                     status_text="${RED}已停用${PLAIN}"
                     is_stopped=true
                 else
@@ -3855,8 +3964,9 @@ show_traffic() {
 
 # 光标停在菜单提示行；仅更新已显示的流量行，避免整屏闪烁。
 refresh_traffic_values() {
-    local count=$1 i port rx tx total rx_f tx_f total_f status_text limit l_bytes rate up
+    local count=$1 i port rx tx total rx_f tx_f total_f status_text limit l_bytes rate up quota_rx quota_tx quota_total
     for ((i=0; i<count; i++)); do
+        quota_total=0
         port=$(jq -r ".inbounds[$i].listen_port" "$CONFIG_FILE")
         read -r rx tx <<< "$(get_port_traffic "$port")"
         total=$((rx + tx))
@@ -3867,13 +3977,15 @@ refresh_traffic_values() {
         if [[ -f "$WORKDIR/limit_${port}.conf" ]]; then
             limit=$(cat "$WORKDIR/limit_${port}.conf")
             l_bytes=$((limit * 1024 * 1024 * 1024))
-            if (( total >= l_bytes )); then
+            read -r quota_rx quota_tx <<< "$(get_quota_traffic "$port")"
+            quota_total=$((quota_rx + quota_tx))
+            if (( quota_total >= l_bytes )); then
                 status_text="${RED}已停用${PLAIN}"
             else
                 status_text="${YELLOW}限${limit}G${PLAIN}"
             fi
         fi
-        if [[ -f "$WORKDIR/limit_rate_${port}.conf" ]] && (( ${l_bytes:-0} == 0 || total < l_bytes )); then
+        if [[ -f "$WORKDIR/limit_rate_${port}.conf" ]] && (( ${l_bytes:-0} == 0 || quota_total < l_bytes )); then
             rate=$(cat "$WORKDIR/limit_rate_${port}.conf")
             if [[ "$status_text" == "${PLAIN}正常${PLAIN}" ]]; then
                 status_text="${YELLOW}限速${rate}M${PLAIN}"
@@ -4066,7 +4178,7 @@ if [[ "$1" == "monitor" ]]; then
             port=${file#*limit_}
             port=${port%.conf}
             limit_gb=$(cat "$file")
-            read rx tx <<< $(get_port_traffic "$port")
+            read rx tx <<< $(get_quota_traffic "$port")
             total=$((rx + tx))
             limit_bytes=$((limit_gb * 1024 * 1024 * 1024))
             if [[ $total -ge $limit_bytes ]]; then
@@ -4386,18 +4498,15 @@ uninstall() {
 }
 
 if [[ "$1" == "reset_port_exec" ]]; then
+    init_nftables
     ensure_block_chain
-    # [Bug6 Fix] 同端口可能有多条残留规则，必须循环按单个 handle 删除
-    sb_nft_del_all sb_block       input          "tcp dport $2 drop"
-    sb_nft_del_all sb_block       input          "udp dport $2 drop"
-    sb_nft_del_all singbox_stats  input_counter  "tcp dport $2"
-    sb_nft_del_all singbox_stats  output_counter "tcp sport $2"
-    sb_nft_del_all singbox_stats  input_counter  "udp dport $2"
-    sb_nft_del_all singbox_stats  output_counter "udp sport $2"
-    nft add rule inet singbox_stats input_counter tcp dport $2 counter
-    nft add rule inet singbox_stats output_counter tcp sport $2 counter
-    nft add rule inet singbox_stats input_counter udp dport $2 counter
-    nft add rule inet singbox_stats output_counter udp sport $2 counter
+    # 仅更新限额周期的起点，不清空节点累计流量的 nftables 计数器。
+    read -r reset_rx reset_tx <<< "$(get_port_traffic "$2")"
+    if ! printf '%s %s\n' "$reset_rx" "$reset_tx" > "$WORKDIR/quota_baseline_${2}.conf.tmp" ||
+       ! mv "$WORKDIR/quota_baseline_${2}.conf.tmp" "$WORKDIR/quota_baseline_${2}.conf"; then
+        echo "无法保存端口 $2 的流量限额周期起点" >&2
+        exit 1
+    fi
     sync_inbound_block "$2"
     send_tg_msg "🔔 [流量重置] 节点 $3 ($2) 已自动重置"
     exit 0
@@ -4524,7 +4633,7 @@ menu() {
     FROM_MODIFY=false
     VIEW_ONLY=false
     check_root
-    check_dependencies
+    check_dependencies || return 1
     create_shortcut
     init_nftables
     # 首次进入脚本时安装开机/周期监控，页面关闭后内核仍继续计数。
